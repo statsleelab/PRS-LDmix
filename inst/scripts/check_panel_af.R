@@ -70,7 +70,10 @@ for (pop in names(dirs)) {
 # 3. Orientation against the index's af1ref.
 pop_desc <- utils::read.table(pop_desc_file, header = TRUE, sep = "\t", quote = "",
   comment.char = "", stringsAsFactors = FALSE, check.names = FALSE)
-n_by_super <- tapply(pop_desc$Number_of_Subjects, toupper(pop_desc$Super_Population), sum)
+# The 33KG file calls this column Number_of_Subject; accept either spelling.
+n_col <- intersect(c("Number_of_Subject", "Number_of_Subjects"), names(pop_desc))[1]
+if (is.na(n_col)) stop("pop_desc has no Number_of_Subject(s) column.")
+n_by_super <- tapply(pop_desc[[n_col]], toupper(pop_desc$Super_Population), sum)
 cat("Sample sizes by superpopulation:\n"); print(n_by_super)
 w <- n_by_super[toupper(names(dirs))]; w <- w / sum(w)
 pooled <- Reduce(`+`, Map(function(d, wk) wk * d$af, written, w))
