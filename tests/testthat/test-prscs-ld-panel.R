@@ -802,3 +802,209 @@ test_that("generate_prscs_ld_panels passes sample_keep to the LD engine and reco
     "named by population"
   )
 })
+
+# Allele frequencies in panels ---------------------------------------------
+
+# Like .mock_compute_superpop_ld_window_by_pop, but each population has its
+# own a1 frequencies so a mix-up between panels would show.
+.af_by_pop <- list(
+  EUR = c(rs1 = 0.05, rs2 = 0.20, rs3 = 0.30, rs4 = 0.05, rs5 = 0.20),
+  AFR = c(rs1 = 0.40, rs2 = 0.60, rs3 = 0.15, rs4 = 0.35, rs5 = 0.70)
+)
+
+.mock_ld_window_af_by_pop <- function(chr, start_bp, end_bp, superpopulation_label, ...,
+                                      min_snps = 2L) {
+  out <- .mock_compute_superpop_ld_window_by_pop(
+    chr, start_bp, end_bp, superpopulation_label, ..., min_snps = min_snps
+  )
+  out$snplist$af1pop <- unname(.af_by_pop[[superpopulation_label]][out$snplist$rsid])
+  out
+}
+
+# Genotypes (10 individuals) whose a1 frequency is exactly .af_by_pop, except
+# rs2: one missing call and 12 a1 copies in the other 9 individuals, so its
+# frequency is 12/18 only if the denominator counts non-missing genotypes.
+.mock_read_superpop_genotypes <- function(chr, start_bp, end_bp, superpopulation_label,
+                                          reference_index_file, reference_data_file,
+                                          reference_pop_desc_file, keep_bp = NULL,
+                                          sample_keep = NULL) {
+  pool <- .mock_snp_pool()[1:5, ]
+  pool$bp <- c(10L, 20L, 30L, 40L, 500L)
+  sub <- pool[pool$bp >= start_bp & pool$bp <= end_bp, , drop = FALSE]
+  if (!is.null(keep_bp)) sub <- sub[sub$bp %in% keep_bp, , drop = FALSE]
+  af <- .af_by_pop[[superpopulation_label]][sub$rsid]
+  geno <- vapply(af, function(p) {
+    k <- round(p * 20)
+    g <- c(rep(2L, k %/% 2), rep(1L, k %% 2))
+    c(g, rep(0L, 10 - length(g)))
+  }, integer(10))
+  geno <- matrix(geno, nrow = 10)
+  if ("rs2" %in% sub$rsid) {
+    j <- which(sub$rsid == "rs2")
+    geno[, j] <- c(2L, 2L, 2L, 2L, 2L, 2L, 0L, 0L, 0L, NA_integer_)
+  }
+  list(snplist = sub[, c("rsid", "chr", "bp", "a1", "a2")], genotypes = geno,
+    samples = data.frame(population = rep("P1", 10), position = 1:10))
+}
+
+.build_af_test_panels <- function(td) {
+  idx_path <- file.path(td, "toy_index.gz")
+  geno_path <- file.path(td, "toy_geno.gz")
+  pop_desc_path <- file.path(td, "toy_pop_desc.txt")
+  output_dir <- file.path(td, "prscs_ref")
+  dir.create(output_dir)
+  snp_pool <- .mock_snp_pool()[1:5, ]
+  snp_pool$bp <- c(10L, 20L, 30L, 40L, 500L)
+  .write_toy_index(idx_path, snp_pool = snp_pool)
+  .write_dummy_file(geno_path)
+  .write_toy_pop_desc(pop_desc_path)
+  dirs <- generate_prscs_ld_panels(
+    reference_index_file = idx_path, reference_data_file = geno_path,
+    reference_pop_desc_file = pop_desc_path, superpopulation_labels = c("EUR", "AFR"),
+    output_dir = output_dir, chromosomes = 1, block_size = 100, verbose = FALSE
+  )
+  list(dirs = dirs, idx = idx_path, geno = geno_path, pop_desc = pop_desc_path)
+}
+
+.read_af <- function(panel_dir) {
+  h5 <- hdf5r::H5File$new(file.path(panel_dir, "ldblk_1kg_chr1.hdf5"), mode = "r")
+  on.exit(h5$close_all())
+  blks <- sprintf("blk_%d", 1:5)
+  list(
+    allele = h5$attr_open("af_allele")$read(),
+    af = lapply(stats::setNames(blks, blks), function(b) as.numeric(h5[[b]][["af"]]$read())),
+    snplist = lapply(stats::setNames(blks, blks), function(b) h5[[b]][["snplist"]]$read())
+  )
+}
+
+test_that("generate_prscs_ld_panels stores each population's own a1 frequency", {
+  skip_if_not_installed("hdf5r")
+  td <- tempfile("gausstest"); dir.create(td)
+  testthat::local_mocked_bindings(computeSuperPopLDWindow = .mock_ld_window_af_by_pop)
+  p <- .build_af_test_panels(td)
+
+  eur <- .read_af(p$dirs$EUR)
+  afr <- .read_af(p$dirs$AFR)
+  expect_identical(eur$allele, "a1")
+  # Same SNPs in both panels (reconciled to rs2, rs3), different frequencies.
+  expect_identical(eur$snplist$blk_1, c("rs2", "rs3"))
+  expect_identical(afr$snplist$blk_1, c("rs2", "rs3"))
+  expect_equal(eur$af$blk_1, c(0.20, 0.30))
+  expect_equal(afr$af$blk_1, c(0.60, 0.15))
+  expect_equal(eur$af$blk_5, 0.20)
+  expect_equal(afr$af$blk_5, 0.70)
+  # Empty stub blocks get an empty af, same length as snplist.
+  for (b in c("blk_2", "blk_3", "blk_4")) expect_length(eur$af[[b]], 0)
+})
+
+test_that("write_prscs_ld_chr stores af in snplist order", {
+  skip_if_not_installed("hdf5r")
+  td <- tempfile("gausstest"); dir.create(td)
+  idx_path <- file.path(td, "toy_index.gz")
+  panel_dir <- file.path(td, "ldblk_1kg_eur33kg"); dir.create(panel_dir)
+  .write_toy_index(idx_path)
+  .write_dummy_file(file.path(td, "g.gz"))
+  .write_toy_pop_desc(file.path(td, "pd.txt"))
+  testthat::local_mocked_bindings(computeSuperPopLDWindow = .mock_compute_superpop_ld_window)
+  write_prscs_ld_chr(1, "EUR", panel_dir, idx_path, file.path(td, "g.gz"),
+    file.path(td, "pd.txt"), block_size = 100, verbose = FALSE)
+
+  h5 <- hdf5r::H5File$new(file.path(panel_dir, "ldblk_1kg_chr1.hdf5"), mode = "r")
+  on.exit(h5$close_all(), add = TRUE)
+  expect_identical(h5$attr_open("af_allele")$read(), "a1")
+  pool <- .mock_snp_pool()
+  snps <- h5[["blk_2"]][["snplist"]]$read()
+  expect_equal(as.numeric(h5[["blk_2"]][["af"]]$read()), pool$af1pop[match(snps, pool$rsid)])
+  expect_length(h5[["blk_3"]][["af"]]$read(), 0)
+})
+
+test_that("add_prscs_panel_af adds af to a panel built without it", {
+  skip_if_not_installed("hdf5r")
+  td <- tempfile("gausstest"); dir.create(td)
+  testthat::local_mocked_bindings(
+    computeSuperPopLDWindow = .mock_ld_window_af_by_pop,
+    readSuperPopGenotypes = .mock_read_superpop_genotypes
+  )
+  p <- .build_af_test_panels(td)
+  written <- .read_af(p$dirs$AFR)
+
+  # Strip af, as in a panel from before af was stored.
+  h5 <- hdf5r::H5File$new(file.path(p$dirs$AFR, "ldblk_1kg_chr1.hdf5"), mode = "r+")
+  for (b in sprintf("blk_%d", 1:5)) h5[[b]]$link_delete("af")
+  h5$attr_delete("af_allele")
+  h5$close_all()
+
+  res <- add_prscs_panel_af(p$dirs$AFR, p$idx, p$geno, p$pop_desc, chromosomes = 1, verbose = FALSE)
+  expect_equal(res$n_snps, 3L)
+
+  added <- .read_af(p$dirs$AFR)
+  expect_identical(added$allele, "a1")
+  # rs2's frequency comes from 9 non-missing individuals: 12 / 18.
+  expect_equal(added$af$blk_1, c(12 / 18, 0.15))
+  expect_equal(added$af$blk_5, written$af$blk_5)
+  expect_length(added$af$blk_2, 0)
+  # LD and SNP lists untouched.
+  expect_identical(added$snplist, written$snplist)
+})
+
+test_that("add_prscs_panel_af refuses to overwrite unless asked", {
+  skip_if_not_installed("hdf5r")
+  td <- tempfile("gausstest"); dir.create(td)
+  testthat::local_mocked_bindings(
+    computeSuperPopLDWindow = .mock_ld_window_af_by_pop,
+    readSuperPopGenotypes = .mock_read_superpop_genotypes
+  )
+  p <- .build_af_test_panels(td)
+  expect_error(
+    add_prscs_panel_af(p$dirs$EUR, p$idx, p$geno, p$pop_desc, chromosomes = 1, verbose = FALSE),
+    "already has 'af'"
+  )
+  add_prscs_panel_af(p$dirs$EUR, p$idx, p$geno, p$pop_desc, chromosomes = 1,
+    overwrite = TRUE, verbose = FALSE)
+  expect_equal(.read_af(p$dirs$EUR)$af$blk_5, 0.20)
+})
+
+test_that("add_prscs_panel_af stops, without writing, when a SNP is not in the reference", {
+  skip_if_not_installed("hdf5r")
+  td <- tempfile("gausstest"); dir.create(td)
+  testthat::local_mocked_bindings(
+    computeSuperPopLDWindow = .mock_ld_window_af_by_pop,
+    readSuperPopGenotypes = function(...) {
+      g <- .mock_read_superpop_genotypes(...)
+      g$snplist$a2[g$snplist$rsid == "rs3"] <- "T"   # allele mismatch
+      g
+    }
+  )
+  p <- .build_af_test_panels(td)
+  before <- .read_af(p$dirs$EUR)
+  expect_error(
+    add_prscs_panel_af(p$dirs$EUR, p$idx, p$geno, p$pop_desc, chromosomes = 1,
+      overwrite = TRUE, verbose = FALSE),
+    "not found in the reference"
+  )
+  expect_identical(.read_af(p$dirs$EUR), before)
+})
+
+test_that("add_prscs_panel_af checks the panel's label and sample_keep", {
+  skip_if_not_installed("hdf5r")
+  td <- tempfile("gausstest"); dir.create(td)
+  testthat::local_mocked_bindings(
+    computeSuperPopLDWindow = .mock_ld_window_af_by_pop,
+    readSuperPopGenotypes = .mock_read_superpop_genotypes
+  )
+  p <- .build_af_test_panels(td)
+  expect_error(
+    add_prscs_panel_af(p$dirs$EUR, p$idx, p$geno, p$pop_desc, chromosomes = 1,
+      superpopulation_label = "AFR", overwrite = TRUE, verbose = FALSE),
+    "was built for EUR"
+  )
+  expect_error(
+    add_prscs_panel_af(p$dirs$EUR, p$idx, p$geno, p$pop_desc, chromosomes = 1,
+      sample_keep = list(P1 = 1:3, P2 = 1:3), overwrite = TRUE, verbose = FALSE),
+    "built from all samples"
+  )
+  expect_error(
+    add_prscs_panel_af(p$dirs$EUR, p$idx, p$geno, p$pop_desc, chromosomes = 2, verbose = FALSE),
+    "Missing panel file"
+  )
+})

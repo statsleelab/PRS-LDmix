@@ -6,7 +6,10 @@
 #' by PRS-CS's \code{parse_ldblk}/\code{parse_ldblk_mix}: an HDF5 file whose root
 #' contains groups \code{blk_1, blk_2, ..., blk_N} (contiguous, 1-indexed, no
 #' wrapping group), each holding an \code{ldblk} dataset (the LD matrix) and a
-#' \code{snplist} dataset (rsids).
+#' \code{snplist} dataset (rsids). Each block also stores \code{bp}, \code{a1},
+#' \code{a2} and \code{af}, the frequency of \code{a1} in this superpopulation's
+#' reference samples (the file attribute \code{af_allele} records that it is
+#' \code{a1}). PRS-CS ignores these extra datasets.
 #'
 #' Blocks must be non-overlapping so each SNP belongs to exactly one block --
 #' PRS-CS's mixing logic (\code{parse_ldblk_mix}) aligns two populations' panels
@@ -114,6 +117,7 @@ write_prscs_ld_chr <- function(chr,
   .h5_write_attr(h5, "eig_floor", as.numeric(min_eigenvalue))
   .h5_write_attr(h5, "superpopulation_label", toupper(superpopulation_label))
   .h5_write_attr(h5, "n_blocks", as.integer(nrow(blocks)))
+  .h5_write_attr(h5, "af_allele", "a1")
 
   snpinfo_parts <- vector("list", nrow(blocks))
 
@@ -398,6 +402,11 @@ generate_prscs_ld_panel <- function(reference_index_file,
 #' block where fewer than 2 SNPs survive reconciliation is written as an
 #' empty stub block in *every* population's panel, so block indices stay
 #' aligned across all of them.
+#'
+#' Each population's block also stores \code{af}, the frequency of \code{a1}
+#' in that population's own reference samples, in the same order as
+#' \code{snplist}. The SNPs are shared across panels but the frequencies are
+#' not, which is what an allele-frequency-based mixing step needs.
 #'
 #' @param reference_index_file Reference panel index file.
 #' @param reference_data_file Reference panel genotype data file.
@@ -956,6 +965,7 @@ read_prscs_block_boundaries <- function(prscs_ref_dir, chromosomes = 1:22) {
       blk_group[["bp"]] <- integer(0)
       blk_group[["a1"]] <- character(0)
       blk_group[["a2"]] <- character(0)
+      blk_group[["af"]] <- numeric(0)
       return(.empty_snpinfo())
     }
     stop(res)
@@ -972,6 +982,7 @@ read_prscs_block_boundaries <- function(prscs_ref_dir, chromosomes = 1:22) {
   blk_group[["bp"]] <- as.integer(snplist$bp)
   blk_group[["a1"]] <- as.character(snplist$a1)
   blk_group[["a2"]] <- as.character(snplist$a2)
+  blk_group[["af"]] <- as.numeric(snplist$af1pop)
 
   data.frame(
     chr = snplist$chr,
@@ -1048,6 +1059,7 @@ read_prscs_block_boundaries <- function(prscs_ref_dir, chromosomes = 1:22) {
     .h5_write_attr(h5, "eig_floor", as.numeric(min_eigenvalue))
     .h5_write_attr(h5, "superpopulation_label", label)
     .h5_write_attr(h5, "n_blocks", as.integer(nrow(blocks)))
+    .h5_write_attr(h5, "af_allele", "a1")
   }
 
   chr_snpinfo_by_pop <- stats::setNames(
@@ -1184,6 +1196,7 @@ read_prscs_block_boundaries <- function(prscs_ref_dir, chromosomes = 1:22) {
       blk_group[["bp"]] <- integer(0)
       blk_group[["a1"]] <- character(0)
       blk_group[["a2"]] <- character(0)
+      blk_group[["af"]] <- numeric(0)
       result[[label]] <- .empty_snpinfo()
     }
     return(result)
@@ -1211,6 +1224,7 @@ read_prscs_block_boundaries <- function(prscs_ref_dir, chromosomes = 1:22) {
     blk_group[["bp"]] <- as.integer(snplist_sub$bp)
     blk_group[["a1"]] <- as.character(snplist_sub$a1)
     blk_group[["a2"]] <- as.character(snplist_sub$a2)
+    blk_group[["af"]] <- as.numeric(snplist_sub$af1pop)
 
     result[[label]] <- data.frame(
       chr = snplist_sub$chr,

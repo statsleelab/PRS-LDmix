@@ -111,4 +111,9 @@ and re-PD'd (via the same shrinkage/eigenvalue floor) after subsetting. A
 block where fewer than 2 SNPs survive reconciliation is written as an
 empty stub block in *every* population's panel, so block indices stay
 aligned across all of them.
+
+Each population's block also stores \code{af}, the frequency of \code{a1}
+in that population's own reference samples, in the same order as
+\code{snplist}. The SNPs are shared across panels but the frequencies are
+not, which is what an allele-frequency-based mixing step needs.
 }
