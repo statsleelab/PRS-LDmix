@@ -13,7 +13,8 @@ mix_ld_block(
 )
 }
 \arguments{
-\item{R_list}{List of K symmetric p x p LD (correlation) matrices.}
+\item{R_list}{List of K p x p LD (correlation) matrices: finite, symmetric,
+unit diagonal, entries in [-1, 1].}
 
 \item{af_list}{List of K length-p allele-frequency vectors. Required for
 \code{"cov"} and \code{"full"}; ignored for \code{"linear"}.}
@@ -45,13 +46,16 @@ mixed LD matrix, with mixing proportions \code{w}. Three estimators:
   \item{\code{"full"}}{\code{"cov"} plus the between-population term from
     DISTMIX, \eqn{\sum_k w_k (\mu_k - \bar\mu)(\mu_k - \bar\mu)^T}, where
     \eqn{\mu_k = 2 p_k} is population k's mean genotype and
-    \eqn{\bar\mu = \sum_k w_k \mu_k}, before re-standardizing. This is the
-    correlation of genotypes in a sample pooled from the K populations in
-    proportions \code{w}.}
+    \eqn{\bar\mu = \sum_k w_k \mu_k}, before re-standardizing. This
+    models the LD of a sample pooled from the K populations in proportions
+    \code{w}: exactly with actual genotype variances (see below),
+    approximately with the default Hardy-Weinberg variances.}
 }
 
 All populations must use the same SNP order and the same coded allele
-(\code{af_list} is the frequency of that allele). Flipping a SNP's coded
+(\code{af_list} is the frequency of that allele). If every matrix in
+\code{R_list} has row names, they must be identical; if \code{af_list} or
+\code{geno_var_list} vectors are named, the names must match too. Flipping a SNP's coded
 allele in every population flips the sign of its row and column in the
 result, for every method, so allele flips can be applied before or after
 mixing.
@@ -62,4 +66,11 @@ The SNP standard deviations default to the Hardy-Weinberg value
 (computed with denominator \eqn{n_k}) and \code{af_list} to half its
 genotype means, \code{"full"} reproduces the pooled-sample correlation
 exactly when \code{w} is the sample-size fractions.
+
+A SNP with zero variance in population k contributes nothing to that
+population's within term, whatever its entries in \code{R_k} (they are
+multiplied by a zero standard deviation), so any finite placeholder works
+there, e.g. 0 off the diagonal. Under \code{"full"} a SNP fixed for
+different alleles in different populations still has positive pooled
+variance; only a SNP with zero pooled variance is an error.
 }

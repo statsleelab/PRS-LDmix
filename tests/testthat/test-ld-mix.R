@@ -10,8 +10,9 @@
   g <- matrix(0L, n, m)
   for (allele in 1:2) {
     u <- z + matrix(stats::rnorm(n * m, sd = 0.5), n, m)
-    thr <- apply(u, 2, stats::quantile, probs = 1 - base_af, names = FALSE)
-    g <- g + (u > matrix(thr, n, m, byrow = TRUE))
+    # One threshold per SNP, at that SNP's own (1 - af) quantile.
+    thr <- vapply(seq_len(m), function(j) stats::quantile(u[, j], 1 - base_af[j], names = FALSE), numeric(1))
+    g <- g + sweep(u, 2, thr, `>`)
   }
   storage.mode(g) <- "double"
   g
@@ -40,6 +41,9 @@ test_that("full reproduces the correlation of genotypes pooled across population
   G2 <- .sim_pop_genotypes(250, c(0.45, 0.05, 0.25, 0.60, 0.10, 0.35), seed = 12)
   m1 <- .pop_moments(G1); m2 <- .pop_moments(G2)
   w <- c(400, 250) / 650
+  # The simulator hits its target frequencies, so the two populations really differ.
+  expect_equal(m1$af, c(0.10, 0.30, 0.50, 0.20, 0.40, 0.15), tolerance = 0.02)
+  expect_equal(m2$af, c(0.45, 0.05, 0.25, 0.60, 0.10, 0.35), tolerance = 0.02)
 
   pooled <- stats::cor(rbind(G1, G2))
   full <- mix_ld_block(list(m1$R, m2$R), list(m1$af, m2$af), w, "full",
@@ -119,14 +123,91 @@ test_that("dimnames come from the first matrix", {
 
 test_that("mix_ld_block validates its inputs", {
   R <- .rand_cor(3, 17); af <- c(0.1, 0.2, 0.3)
-  expect_error(mix_ld_block(list(R, R), w = c(0.5, 0.6)), "summing to 1")
-  expect_error(mix_ld_block(list(R, R), w = c(1.5, -0.5)), "non-negative")
+  expect_error(mix_ld_block(list(R, R), w = c(0.5, 0.6)), "must sum to 1")
+  expect_error(mix_ld_block(list(R, R), w = c(1.5, -0.5)), "must be non-negative")
+  expect_error(mix_ld_block(list(R, R), w = 1), "2 mixing proportions")
   expect_error(mix_ld_block(list(R, R[1:2, 1:2]), w = c(0.5, 0.5)), "3 x 3")
   expect_error(mix_ld_block(list(R, R), w = c(0.5, 0.5), method = "cov"), "af_list")
   expect_error(mix_ld_block(list(R, R), list(af, c(0.1, 1.2, 0.3)), c(0.5, 0.5), "full"), "\\[0, 1\\]")
   expect_error(mix_ld_block(list(R, R), list(af, af), c(0.5, 0.5), "full",
     geno_var_list = list(c(1, 1, 1))), "2 variance vectors")
+  expect_error(mix_ld_block(list(R, R), list(af, af), c(0.5, 0.5), "full",
+    geno_var_list = list(c(1, Inf, 1), c(1, 1, 1))), "finite")
   expect_error(mix_ld_block(list(R, R), list(c(0, .2, .3), c(1, .2, .3)), c(.5, .5), "cov"),
     "zero pooled variance")
   expect_error(mix_ld_block(list(R, R), w = c(0.5, 0.5), method = "bogus"))
+})
+
+test_that("full matches a value computed by hand from the default HWE variances", {
+  # Two SNPs, two populations, w = (0.5, 0.5). Written out term by term so a
+  # wrong variance scale (p(1-p), 4p(1-p)) or a wrong mean (p) would fail.
+  R1 <- matrix(c(1, 0.3, 0.3, 1), 2); R2 <- matrix(c(1, 0.1, 0.1, 1), 2)
+  p1 <- c(0.1, 0.4); p2 <- c(0.5, 0.2)
+  v1 <- 2 * p1 * (1 - p1); v2 <- 2 * p2 * (1 - p2)
+  mu1 <- 2 * p1; mu2 <- 2 * p2; mb <- (mu1 + mu2) / 2
+  cov12 <- 0.5 * 0.3 * sqrt(v1[1] * v1[2]) + 0.5 * 0.1 * sqrt(v2[1] * v2[2]) +
+    0.5 * (mu1[1] - mb[1]) * (mu1[2] - mb[2]) + 0.5 * (mu2[1] - mb[1]) * (mu2[2] - mb[2])
+  var_pool <- 0.5 * v1 + 0.5 * v2 + 0.5 * (mu1 - mb)^2 + 0.5 * (mu2 - mb)^2
+  expected <- cov12 / sqrt(var_pool[1] * var_pool[2])
+  expect_equal(expected, -0.0339185, tolerance = 1e-6)
+  M <- mix_ld_block(list(R1, R2), list(p1, p2), c(0.5, 0.5), "full")
+  expect_equal(M[1, 2], expected, tolerance = 1e-12)
+
+  cov12_within <- 0.5 * 0.3 * sqrt(v1[1] * v1[2]) + 0.5 * 0.1 * sqrt(v2[1] * v2[2])
+  var_within <- 0.5 * v1 + 0.5 * v2
+  M_cov <- mix_ld_block(list(R1, R2), list(p1, p2), c(0.5, 0.5), "cov")
+  expect_equal(M_cov[1, 2], cov12_within / sqrt(prod(var_within)), tolerance = 1e-12)
+})
+
+test_that("the default variances are 2p(1-p)", {
+  R1 <- .rand_cor(6, 21); R2 <- .rand_cor(6, 22)
+  set.seed(23)
+  af <- replicate(2, stats::runif(6, 0.02, 0.98), simplify = FALSE)
+  hwe <- lapply(af, function(p) 2 * p * (1 - p))
+  for (m in c("cov", "full")) {
+    expect_equal(mix_ld_block(list(R1, R2), af, c(0.35, 0.65), m),
+      mix_ld_block(list(R1, R2), af, c(0.35, 0.65), m, geno_var_list = hwe), tolerance = 1e-14, info = m)
+  }
+})
+
+test_that("a SNP fixed for opposite alleles in two populations works under full", {
+  # SNP 1 is all 0 in population 1 and all 2 in population 2; its LD rows are
+  # placeholders (0) because the variance there is zero.
+  set.seed(31)
+  G1 <- cbind(0, .sim_pop_genotypes(300, c(0.2, 0.4), seed = 32))
+  G2 <- cbind(2, .sim_pop_genotypes(300, c(0.5, 0.1), seed = 33))
+  placeholder_cor <- function(G) {
+    R <- suppressWarnings(stats::cor(G)); R[is.na(R)] <- 0; diag(R) <- 1; R
+  }
+  mom <- function(G) { mu <- colMeans(G); list(af = mu / 2, var = colMeans(sweep(G, 2, mu)^2)) }
+  m1 <- mom(G1); m2 <- mom(G2)
+  full <- mix_ld_block(list(placeholder_cor(G1), placeholder_cor(G2)), list(m1$af, m2$af), c(0.5, 0.5),
+    "full", geno_var_list = list(m1$var, m2$var))
+  expect_equal(full, stats::cor(rbind(G1, G2)), tolerance = 1e-12)
+  # Without the between term the fixed SNP has no variance at all.
+  expect_error(mix_ld_block(list(placeholder_cor(G1), placeholder_cor(G2)), list(m1$af, m2$af),
+    c(0.5, 0.5), "cov", geno_var_list = list(m1$var, m2$var)), "zero pooled variance")
+})
+
+test_that("mix_ld_block rejects matrices that are not correlation matrices", {
+  R <- .rand_cor(3, 41); af <- list(c(.1, .2, .3), c(.3, .2, .1))
+  bad_sym <- R; bad_sym[1, 2] <- bad_sym[1, 2] + 0.1
+  bad_diag <- R; diag(bad_diag) <- 2
+  bad_range <- matrix(c(1, 2, 2, 1), 2)
+  bad_inf <- R; bad_inf[1, 2] <- bad_inf[2, 1] <- Inf
+  expect_error(mix_ld_block(list(R, bad_sym), w = c(.5, .5)), "not symmetric")
+  expect_error(mix_ld_block(list(R, bad_diag), w = c(.5, .5)), "unit diagonal")
+  expect_error(mix_ld_block(list(bad_range), w = 1), "outside \\[-1, 1\\]")
+  expect_error(mix_ld_block(list(R, bad_inf), w = c(.5, .5)), "non-finite")
+})
+
+test_that("mix_ld_block requires the same SNPs in the same order when names are given", {
+  R <- .rand_cor(3, 42); snps <- c("rs1", "rs2", "rs3")
+  R1 <- R; dimnames(R1) <- list(snps, snps)
+  R2 <- R[c(2, 1, 3), c(2, 1, 3)]; dimnames(R2) <- list(snps[c(2, 1, 3)], snps[c(2, 1, 3)])
+  expect_error(mix_ld_block(list(R1, R2), w = c(.5, .5)), "different SNPs or SNP order")
+  af_ok <- stats::setNames(c(.1, .2, .3), snps)
+  af_bad <- stats::setNames(c(.1, .2, .3), snps[c(2, 1, 3)])
+  expect_silent(mix_ld_block(list(R1, R1), list(af_ok, af_ok), c(.5, .5), "full"))
+  expect_error(mix_ld_block(list(R1, R1), list(af_ok, af_bad), c(.5, .5), "full"), "names do not match")
 })

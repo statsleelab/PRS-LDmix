@@ -15,13 +15,16 @@
 #'   \item{\code{"full"}}{\code{"cov"} plus the between-population term from
 #'     DISTMIX, \eqn{\sum_k w_k (\mu_k - \bar\mu)(\mu_k - \bar\mu)^T}, where
 #'     \eqn{\mu_k = 2 p_k} is population k's mean genotype and
-#'     \eqn{\bar\mu = \sum_k w_k \mu_k}, before re-standardizing. This is the
-#'     correlation of genotypes in a sample pooled from the K populations in
-#'     proportions \code{w}.}
+#'     \eqn{\bar\mu = \sum_k w_k \mu_k}, before re-standardizing. This
+#'     models the LD of a sample pooled from the K populations in proportions
+#'     \code{w}: exactly with actual genotype variances (see below),
+#'     approximately with the default Hardy-Weinberg variances.}
 #' }
 #'
 #' All populations must use the same SNP order and the same coded allele
-#' (\code{af_list} is the frequency of that allele). Flipping a SNP's coded
+#' (\code{af_list} is the frequency of that allele). If every matrix in
+#' \code{R_list} has row names, they must be identical; if \code{af_list} or
+#' \code{geno_var_list} vectors are named, the names must match too. Flipping a SNP's coded
 #' allele in every population flips the sign of its row and column in the
 #' result, for every method, so allele flips can be applied before or after
 #' mixing.
@@ -33,7 +36,15 @@
 #' genotype means, \code{"full"} reproduces the pooled-sample correlation
 #' exactly when \code{w} is the sample-size fractions.
 #'
-#' @param R_list List of K symmetric p x p LD (correlation) matrices.
+#' A SNP with zero variance in population k contributes nothing to that
+#' population's within term, whatever its entries in \code{R_k} (they are
+#' multiplied by a zero standard deviation), so any finite placeholder works
+#' there, e.g. 0 off the diagonal. Under \code{"full"} a SNP fixed for
+#' different alleles in different populations still has positive pooled
+#' variance; only a SNP with zero pooled variance is an error.
+#'
+#' @param R_list List of K p x p LD (correlation) matrices: finite, symmetric,
+#'   unit diagonal, entries in [-1, 1].
 #' @param af_list List of K length-p allele-frequency vectors. Required for
 #'   \code{"cov"} and \code{"full"}; ignored for \code{"linear"}.
 #' @param w Length-K mixing proportions: non-negative, summing to 1.
@@ -67,7 +78,7 @@ mix_ld_block <- function(R_list, af_list = NULL, w, method = c("linear", "cov", 
 
   s <- sqrt(diag(S))
   if (any(!is.finite(s)) || any(s <= 0)) {
-    stop(sprintf("%d SNP(s) have zero pooled variance (monomorphic in every population with w > 0).",
+    stop(sprintf("%d SNP(s) have zero pooled variance (fixed for the same allele in every population with w > 0).",
       sum(!(is.finite(s) & s > 0))), call. = FALSE)
   }
   out <- S / tcrossprod(s)
@@ -92,10 +103,29 @@ mix_ld_block <- function(R_list, af_list = NULL, w, method = c("linear", "cov", 
     if (!is.matrix(R) || !is.numeric(R) || nrow(R) != p || ncol(R) != p) {
       stop(sprintf("R_list[[%d]] must be a numeric %d x %d matrix.", k, p, p), call. = FALSE)
     }
-    if (anyNA(R)) stop(sprintf("R_list[[%d]] has missing values.", k), call. = FALSE)
+    if (any(!is.finite(R))) stop(sprintf("R_list[[%d]] has missing or non-finite values.", k), call. = FALSE)
+    if (max(abs(R - t(R))) > 1e-8) stop(sprintf("R_list[[%d]] is not symmetric.", k), call. = FALSE)
+    if (max(abs(diag(R) - 1)) > 1e-6) stop(sprintf("R_list[[%d]] does not have a unit diagonal.", k), call. = FALSE)
+    if (max(abs(R)) > 1 + 1e-8) stop(sprintf("R_list[[%d]] has entries outside [-1, 1].", k), call. = FALSE)
   }
-  if (!is.numeric(w) || length(w) != K || anyNA(w) || any(w < 0) || abs(sum(w) - 1) > 1e-6) {
-    stop(sprintf("'w' must be %d non-negative proportions summing to 1.", K), call. = FALSE)
+  snp_names <- lapply(R_list, rownames)
+  if (all(!vapply(snp_names, is.null, logical(1)))) {
+    for (k in seq_len(K)[-1]) {
+      if (!identical(snp_names[[k]], snp_names[[1]])) {
+        stop(sprintf("R_list[[%d]] has different SNPs or SNP order from R_list[[1]].", k), call. = FALSE)
+      }
+    }
+  }
+  if (!is.numeric(w) || length(w) != K || anyNA(w)) {
+    stop(sprintf("'w' must be %d mixing proportions.", K), call. = FALSE)
+  }
+  if (any(w < 0)) stop("'w' must be non-negative.", call. = FALSE)
+  if (abs(sum(w) - 1) > 1e-6) stop(sprintf("'w' must sum to 1 (it sums to %g).", sum(w)), call. = FALSE)
+
+  check_vec_names <- function(x, what, k) {
+    if (!is.null(names(x)) && !is.null(snp_names[[1]]) && !identical(names(x), snp_names[[1]])) {
+      stop(sprintf("%s[[%d]] names do not match the SNPs of R_list[[1]].", what, k), call. = FALSE)
+    }
   }
   if (method != "linear") {
     if (!is.list(af_list) || length(af_list) != K) {
@@ -107,6 +137,7 @@ mix_ld_block <- function(R_list, af_list = NULL, w, method = c("linear", "cov", 
       if (!is.numeric(a) || length(a) != p || anyNA(a) || any(a < 0 | a > 1)) {
         stop(sprintf("af_list[[%d]] must be %d frequencies in [0, 1].", k, p), call. = FALSE)
       }
+      check_vec_names(a, "af_list", k)
     }
   }
   if (!is.null(geno_var_list)) {
@@ -115,9 +146,10 @@ mix_ld_block <- function(R_list, af_list = NULL, w, method = c("linear", "cov", 
     }
     for (k in seq_len(K)) {
       g <- geno_var_list[[k]]
-      if (!is.numeric(g) || length(g) != p || anyNA(g) || any(g < 0)) {
-        stop(sprintf("geno_var_list[[%d]] must be %d non-negative variances.", k, p), call. = FALSE)
+      if (!is.numeric(g) || length(g) != p || any(!is.finite(g)) || any(g < 0)) {
+        stop(sprintf("geno_var_list[[%d]] must be %d finite, non-negative variances.", k, p), call. = FALSE)
       }
+      check_vec_names(g, "geno_var_list", k)
     }
   }
   invisible(TRUE)
